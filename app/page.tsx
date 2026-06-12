@@ -157,7 +157,7 @@ export default function Home() {
     } else {
       const newVolumes = volumes.map(vol => ({
         ...vol,
-        chapters: vol.chapters.filter(c => c.id !== currentSelect.id)
+        chapters: vol.chapters.filter((c: any) => c.id !== currentSelect?.id)
       }));
       setVolumes(newVolumes);
       setCurrentSelect(null);

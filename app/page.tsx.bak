@@ -1,0 +1,642 @@
+'use client';
+
+import { useState, useEffect, useRef } from 'react';
+import { 
+  saveVolumes, loadVolumes, saveChapterContent, loadChapterContent,
+  getMemoryContent, saveMemoryFiles, loadMemoryFiles,
+  saveAiConfig, loadAiConfig, saveChatMessage, loadChatHistory, clearChatHistory,
+  type Volume, type Chapter, type ChatMessage
+} from '@/lib/db';
+
+export default function Home() {
+  // ===================== 状态管理 =====================
+  const [theme, setTheme] = useState<'light' | 'dark'>('light');
+  const [volumes, setVolumes] = useState<Volume[]>([]);
+  const [currentSelect, setCurrentSelect] = useState<{ id: number; type: string; name?: string } | null>(null);
+  const [importedTextData, setImportedTextData] = useState<Record<string, string>>({});
+  const [memoryData, setMemoryData] = useState<{ files: any[]; content: string }>({ files: [], content: "" });
+  const [aiConfig, setAiConfig] = useState({ platform: "qianwen", key: "", url: "", model: "" });
+  const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
+  const [currentWordLimit, setCurrentWordLimit] = useState(2000);
+  const [novelContent, setNovelContent] = useState("");
+  const [aiResult, setAiResult] = useState("");
+  const [toolResult, setToolResult] = useState("");
+  const [chatInput, setChatInput] = useState("");
+  const [isLoading, setIsLoading] = useState(false);
+
+  // ===================== 初始化加载数据 =====================
+  useEffect(() => {
+    const loadData = async () => {
+      // 加载主题
+      const savedTheme = localStorage.getItem('novelTheme') as 'light' | 'dark' || 'light';
+      setTheme(savedTheme);
+      
+      // 从 IndexedDB 加载卷章
+      const savedVolumes = await loadVolumes();
+      if (savedVolumes.length > 0) {
+        setVolumes(savedVolumes);
+      }
+      
+      // 加载 AI 配置
+      const config = await loadAiConfig();
+      if (config) {
+        setAiConfig({
+          platform: config.platform,
+          key: config.key,
+          url: config.url,
+          model: config.model
+        });
+      }
+      
+      // 加载对话历史
+      const history = await loadChatHistory();
+      if (history.length > 0) {
+        setChatHistory(history);
+      }
+      
+      // 加载记忆库内容
+      const memoryContent = await getMemoryContent();
+      if (memoryContent) {
+        setMemoryData(prev => ({ ...prev, content: memoryContent }));
+      }
+    };
+    loadData();
+  }, []);
+
+  // 保存卷章到 IndexedDB
+  useEffect(() => {
+    if (volumes.length > 0) {
+      saveVolumes(volumes);
+    }
+  }, [volumes]);
+
+  // 自动保存当前章节内容（防抖）
+  useEffect(() => {
+    const saveCurrentContent = async () => {
+      if (currentSelect?.type === 'chap' && novelContent !== undefined && novelContent !== null) {
+        await saveChapterContent(currentSelect.id, novelContent);
+      }
+    };
+    
+    const timer = setTimeout(saveCurrentContent, 1000);
+    return () => clearTimeout(timer);
+  }, [novelContent, currentSelect]);
+
+  // ===================== 辅助函数 =====================
+  const showMsg = (text: string) => {
+    alert(text);
+  };
+
+  const cleanText = (str: string) => {
+    return str.replace(/[\x00-\x1F\x7F]/g, "").trim();
+  };
+
+  // ===================== 章节匹配 =====================
+  const matchChapterContent = async (nodeId: number, nodeName: string) => {
+    let content = "";
+    
+    // 从 IndexedDB 加载章节内容
+    const savedContent = await loadChapterContent(nodeId);
+    if (savedContent) {
+      content += `【章节正文】\n${savedContent}\n\n`;
+    }
+    
+    // 从记忆库匹配
+    if (memoryData.content) {
+      const keywords = nodeName.split(/[第章节\s、，。]/).filter(k => k.length > 1);
+      for (const word of keywords) {
+        const idx = memoryData.content.indexOf(word);
+        if (idx > -1) {
+          const start = Math.max(0, idx - 100);
+          const end = Math.min(memoryData.content.length, idx + 300);
+          content += `【记忆库匹配】\n${memoryData.content.slice(start, end)}\n\n`;
+          break;
+        }
+      }
+    }
+    return content || "暂无内容，开始写作吧！";
+  };
+
+  // ===================== 选中节点 =====================
+  const selectNode = async (id: number, type: string, name: string = "") => {
+    // 先保存当前章节内容
+    if (currentSelect?.type === 'chap' && novelContent) {
+      await saveChapterContent(currentSelect.id, novelContent);
+    }
+    
+    setCurrentSelect({ id, type, name });
+    
+    if (type === "chap") {
+      const content = await loadChapterContent(id);
+      if (content) {
+        setNovelContent(content);
+      } else {
+        const matched = await matchChapterContent(id, name);
+        setNovelContent(matched);
+      }
+    } else {
+      setNovelContent("");
+    }
+  };
+
+  // ===================== 新增卷 =====================
+  const addVolume = () => {
+    const name = prompt("请输入卷名称：");
+    if (name && name.trim()) {
+      const newVol = { id: Date.now(), name: name.trim(), chapters: [] };
+      setVolumes([...volumes, newVol]);
+      showMsg(`新增卷【${name}】成功`);
+    }
+  };
+
+  // ===================== 新增章节 =====================
+  const addChapter = () => {
+    if (!currentSelect || currentSelect.type !== "vol") {
+      alert("请先选中一个卷（左侧点击卷名称）");
+      return;
+    }
+    
+    const name = prompt("请输入章节名称：");
+    if (name && name.trim()) {
+      const newChapter = { id: Date.now(), name: name.trim() };
+      const newVolumes = volumes.map(vol => {
+        if (vol.id === currentSelect.id) {
+          return { ...vol, chapters: [...vol.chapters, newChapter] };
+        }
+        return vol;
+      });
+      setVolumes(newVolumes);
+      showMsg(`新增章节【${name}】成功`);
+    }
+  };
+
+  // ===================== 删除选中 =====================
+  const deleteNode = () => {
+    if (!currentSelect) {
+      alert("请先选中要删除的卷或章节");
+      return;
+    }
+    
+    if (currentSelect.type === "vol") {
+      setVolumes(volumes.filter(v => v.id !== currentSelect.id));
+      setCurrentSelect(null);
+      setNovelContent("");
+      showMsg("删除卷成功");
+    } else {
+      const newVolumes = volumes.map(vol => ({
+        ...vol,
+        chapters: vol.chapters.filter((c: Chapter) => c.id !== currentSelect?.id)
+      }));
+      setVolumes(newVolumes);
+      setCurrentSelect(null);
+      setNovelContent("");
+      showMsg("删除章节成功");
+    }
+  };
+
+  // ===================== 清空所有卷章 =====================
+  const clearAll = () => {
+    if (confirm("确定要清空所有卷和章节吗？")) {
+      setVolumes([]);
+      setCurrentSelect(null);
+      setNovelContent("");
+      showMsg("已清空所有卷章");
+    }
+  };
+
+  // ===================== AI 生成内容 =====================
+  const generateContent = async () => {
+  if (!novelContent || novelContent.trim().length === 0) {
+    alert("请先在编辑区输入一些内容作为上下文");
+    return;
+  }
+
+  setIsLoading(true);
+  setAiResult("🤖 AI 思考中...");
+
+  try {
+    const wordLimit = currentWordLimit || 3000;
+    
+    const response = await fetch('/api/ai', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [
+          { role: 'system', content: '你是一个专业的小说写作助手。请严格按照要求的字数续写，内容要充实、细腻，不要偷工减料。只返回续写内容，不要有任何解释或说明。' },
+          { role: 'user', content: `请根据以下内容续写小说，要求**严格达到 ${wordLimit} 字左右**，内容要详细、描写要充分：\n\n${novelContent.slice(0, 2000)}` }
+        ],
+        maxTokens: wordLimit + 500  // 放宽限制
+      })
+    });
+
+    const data = await response.json();
+    
+    if (data.error) {
+      setAiResult(`❌ 错误：${data.error}`);
+    } else {
+      setAiResult(data.content);
+    }
+  } catch (error) {
+    console.error("AI 生成错误:", error);
+    setAiResult("❌ 网络错误，请检查后端服务是否正常运行");
+  } finally {
+    setIsLoading(false);
+  }
+};
+
+  // ===================== 发送对话 =====================
+  const sendChat = async () => {
+    if (!chatInput.trim()) return;
+    
+    const userMsg = chatInput.trim();
+    const newUserMsg: ChatMessage = { type: 'user', content: userMsg, timestamp: Date.now() };
+    setChatHistory(prev => [...prev, newUserMsg]);
+    await saveChatMessage(newUserMsg);
+    
+    setChatInput("");
+    
+    const thinkingMsg: ChatMessage = { type: 'ai', content: "🤖 思考中...", timestamp: Date.now() };
+    setChatHistory(prev => [...prev, thinkingMsg]);
+
+    try {
+      const response = await fetch('/api/ai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: [
+            { role: 'system', content: '你是小说写作助手，帮助用户修改、优化或讨论小说内容。简洁专业地回答问题。' },
+            { role: 'user', content: userMsg }
+          ],
+          maxTokens: 1000
+        })
+      });
+
+      const data = await response.json();
+      
+      const aiResponseMsg: ChatMessage = {
+        type: 'ai',
+        content: data.content || "抱歉，处理出错",
+        timestamp: Date.now()
+      };
+      
+      setChatHistory(prev => {
+        const newHistory = [...prev];
+        newHistory[newHistory.length - 1] = aiResponseMsg;
+        return newHistory;
+      });
+      await saveChatMessage(aiResponseMsg);
+      
+    } catch (error) {
+      const errorMsg: ChatMessage = {
+        type: 'ai',
+        content: "网络错误，请重试",
+        timestamp: Date.now()
+      };
+      setChatHistory(prev => {
+        const newHistory = [...prev];
+        newHistory[newHistory.length - 1] = errorMsg;
+        return newHistory;
+      });
+    }
+  };
+
+  // ===================== 清空对话 =====================
+  const clearChat = async () => {
+    await clearChatHistory();
+    setChatHistory([]);
+    showMsg("已清空对话");
+  };
+
+  // ===================== 写作工具箱 =====================
+  const getToolMaterial = async (type: string) => {
+    setIsLoading(true);
+    setToolResult("🤖 获取素材中...");
+    
+    const typeMap: Record<string, string> = {
+      '情绪素材': '情绪描写素材，如喜怒哀乐的心理描写',
+      '修辞描写': '修辞描写素材，如比喻、拟人、排比等手法示例',
+      '场景描写': '场景描写素材，如环境、天气、氛围描写',
+      '诗词典故': '诗词典故素材，可引用的古诗词和典故'
+    };
+    
+    try {
+      const response = await fetch('/api/ai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: [
+            { role: 'system', content: '你是小说写作辅助工具，提供简洁实用的写作素材。' },
+            { role: 'user', content: `请提供一些${typeMap[type]}，内容精简直接，每个素材一行。` }
+          ],
+          maxTokens: 800
+        })
+      });
+      
+      const data = await response.json();
+      setToolResult(data.content || "获取素材失败");
+    } catch (error) {
+      setToolResult("获取素材失败，请重试");
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // ===================== 保存 AI 配置 =====================
+  const saveConfig = async () => {
+    await saveAiConfig({
+      id: 1,
+      platform: aiConfig.platform,
+      key: aiConfig.key,
+      url: aiConfig.url,
+      model: aiConfig.model
+    });
+    showMsg("配置已保存");
+  };
+
+  // ===================== 渲染目录树 =====================
+  const TreeView = () => {
+    return (
+      <div style={{ flex: 1, overflowY: 'auto' }}>
+        {volumes.map(vol => (
+          <div key={vol.id}>
+            <div
+              onClick={() => selectNode(vol.id, "vol", vol.name)}
+              style={{
+                padding: '8px 12px',
+                margin: '2px 0',
+                borderRadius: '4px',
+                cursor: 'pointer',
+                background: currentSelect?.id === vol.id && currentSelect?.type === 'vol' ? '#409eff' : 'transparent',
+                color: currentSelect?.id === vol.id && currentSelect?.type === 'vol' ? '#fff' : 'inherit',
+                fontWeight: 'bold'
+              }}
+            >
+              📂 {vol.name}
+            </div>
+            <div style={{ marginLeft: '20px' }}>
+              {vol.chapters.map((chap: Chapter) => (
+                <div
+                  key={chap.id}
+                  onClick={() => selectNode(chap.id, "chap", chap.name)}
+                  style={{
+                    padding: '6px 12px',
+                    margin: '2px 0',
+                    borderRadius: '4px',
+                    cursor: 'pointer',
+                    background: currentSelect?.id === chap.id && currentSelect?.type === 'chap' ? '#409eff' : 'transparent',
+                    color: currentSelect?.id === chap.id && currentSelect?.type === 'chap' ? '#fff' : 'inherit'
+                  }}
+                >
+                  📄 {chap.name}
+                </div>
+              ))}
+            </div>
+          </div>
+        ))}
+        {volumes.length === 0 && (
+          <div style={{ padding: '12px', color: '#999', textAlign: 'center' }}>
+            暂无卷章，点击上方按钮新增
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  // ===================== 渲染界面 =====================
+  return (
+    <div style={{
+      display: 'grid',
+      gridTemplateColumns: '300px 420px 1fr',
+      gap: '12px',
+      padding: '12px',
+      height: '100vh',
+      backgroundColor: theme === 'dark' ? '#1a1a22' : '#f5f6f8',
+      color: theme === 'dark' ? '#e8e8e8' : '#222222'
+    }}>
+      {/* 左栏 */}
+      <div style={{
+        background: theme === 'dark' ? '#25252d' : '#ffffff',
+        borderRadius: '8px',
+        padding: '12px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '10px',
+        overflow: 'hidden',
+        boxShadow: '0 2px 10px rgba(0,0,0,0.08)'
+      }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: '8px', borderBottom: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}` }}>
+          <span style={{ fontSize: '16px', fontWeight: 'bold' }}>小说卷章目录</span>
+          <button onClick={() => {
+            const newTheme = theme === 'dark' ? 'light' : 'dark';
+            setTheme(newTheme);
+            localStorage.setItem('novelTheme', newTheme);
+          }} style={{ padding: '4px 12px', background: '#409eff', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer' }}>切换主题</button>
+        </div>
+        
+        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+          <button onClick={addVolume} style={{ padding: '6px 12px', background: '#67c23a', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer' }}>新增卷</button>
+          <button onClick={addChapter} style={{ padding: '6px 12px', background: '#e6a23c', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer' }}>新增章节</button>
+          <button onClick={deleteNode} style={{ padding: '6px 12px', background: '#f56c6c', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer' }}>删除选中</button>
+          <button onClick={clearAll} style={{ padding: '6px 12px', background: '#909399', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer' }}>清空目录</button>
+        </div>
+        
+        <TreeView />
+        
+        <div style={{ margin: '8px 0', borderTop: `1px dashed ${theme === 'dark' ? '#333' : '#e0e0e0'}` }}></div>
+        
+        <div style={{ fontSize: '14px', fontWeight: 'bold' }}>章节内容</div>
+        <textarea
+          value={novelContent}
+          onChange={(e) => setNovelContent(e.target.value)}
+          style={{
+            flex: 1,
+            minHeight: '200px',
+            padding: '8px',
+            border: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}`,
+            borderRadius: '4px',
+            background: theme === 'dark' ? '#1a1a22' : '#fff',
+            color: theme === 'dark' ? '#e8e8e8' : '#222',
+            resize: 'none',
+            fontSize: '14px'
+          }}
+          placeholder="点击左侧章节开始编辑..."
+        />
+        <div style={{ fontSize: '12px', color: '#999', textAlign: 'right' }}>字数：{novelContent.length}</div>
+      </div>
+
+      {/* 中栏 */}
+      <div style={{
+        background: theme === 'dark' ? '#25252d' : '#ffffff',
+        borderRadius: '8px',
+        padding: '12px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '10px',
+        overflow: 'auto',
+        boxShadow: '0 2px 10px rgba(0,0,0,0.08)'
+      }}>
+        <div style={{ fontSize: '16px', fontWeight: 'bold', paddingBottom: '8px', borderBottom: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}` }}>AI接口配置</div>
+        
+        <select value={aiConfig.platform} onChange={(e) => setAiConfig({ ...aiConfig, platform: e.target.value })} style={{ padding: '6px 8px', borderRadius: '4px', border: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}`, background: theme === 'dark' ? '#1a1a22' : '#fff' }}>
+          <option value="qianwen">通义千问</option>
+          <option value="glm">智谱GLM</option>
+          <option value="deepseek">DeepSeek</option>
+        </select>
+        <input placeholder="API Key" value={aiConfig.key} onChange={(e) => setAiConfig({ ...aiConfig, key: e.target.value })} style={{ padding: '6px 8px', borderRadius: '4px', border: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}`, background: theme === 'dark' ? '#1a1a22' : '#fff' }} />
+        <input placeholder="接口地址" value={aiConfig.url} onChange={(e) => setAiConfig({ ...aiConfig, url: e.target.value })} style={{ padding: '6px 8px', borderRadius: '4px', border: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}`, background: theme === 'dark' ? '#1a1a22' : '#fff' }} />
+        <input placeholder="模型名称" value={aiConfig.model} onChange={(e) => setAiConfig({ ...aiConfig, model: e.target.value })} style={{ padding: '6px 8px', borderRadius: '4px', border: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}`, background: theme === 'dark' ? '#1a1a22' : '#fff' }} />
+        <button onClick={saveConfig} style={{ padding: '6px 12px', background: '#409eff', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer' }}>保存配置</button>
+        
+        <div style={{ margin: '8px 0', borderTop: `1px dashed ${theme === 'dark' ? '#333' : '#e0e0e0'}` }}></div>
+        
+        <div style={{ fontSize: '16px', fontWeight: 'bold', paddingBottom: '8px', borderBottom: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}` }}>写作设定</div>
+        <textarea placeholder="本章大纲" rows={2} style={{ padding: '6px 8px', borderRadius: '4px', border: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}`, background: theme === 'dark' ? '#1a1a22' : '#fff' }}></textarea>
+        <textarea placeholder="人物设定" rows={2} style={{ padding: '6px 8px', borderRadius: '4px', border: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}`, background: theme === 'dark' ? '#1a1a22' : '#fff' }}></textarea>
+        <textarea placeholder="世界观设定" rows={2} style={{ padding: '6px 8px', borderRadius: '4px', border: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}`, background: theme === 'dark' ? '#1a1a22' : '#fff' }}></textarea>
+        
+        <div style={{ margin: '8px 0', borderTop: `1px dashed ${theme === 'dark' ? '#333' : '#e0e0e0'}` }}></div>
+        
+        <div style={{ fontSize: '16px', fontWeight: 'bold', paddingBottom: '8px', borderBottom: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}` }}>记忆库</div>
+        <div style={{ fontSize: '12px', color: '#999' }}>
+          记忆库内容将用于智能匹配
+          {memoryData.content && <span>（已加载 {Math.floor(memoryData.content.length / 1000)}KB）</span>}
+        </div>
+      </div>
+
+      {/* 右栏 */}
+      <div style={{
+        background: theme === 'dark' ? '#25252d' : '#ffffff',
+        borderRadius: '8px',
+        padding: '12px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '10px',
+        overflow: 'auto',
+        boxShadow: '0 2px 10px rgba(0,0,0,0.08)'
+      }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: '8px', borderBottom: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}` }}>
+          <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+            <span style={{ fontWeight: 'bold' }}>AI生成</span>
+            <select 
+              onChange={(e) => setCurrentWordLimit(parseInt(e.target.value))} 
+              style={{ 
+                padding: '4px 8px', 
+                borderRadius: '4px',
+                backgroundColor: theme === 'dark' ? '#1a1a22' : '#fff',
+                color: theme === 'dark' ? '#e8e8e8' : '#222',
+                border: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}`
+              }}
+            >
+              <option value="500">500字</option>
+              <option value="800">800字</option>
+              <option value="1000">1000字</option>
+              <option value="1500">1500字</option>
+              <option value="2000" selected>2000字</option>
+              <option value="2500">2500字</option>
+              <option value="3000">3000字</option>
+              <option value="3500">3500字</option>
+              <option value="4000">4000字</option>
+              <option value="5000">5000字</option>
+            </select>
+          </div>
+        </div>
+        
+        <textarea
+          value={aiResult}
+          onChange={(e) => setAiResult(e.target.value)}
+          placeholder="AI生成结果将显示在这里"
+          style={{
+            height: '150px',
+            padding: '8px',
+            border: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}`,
+            borderRadius: '4px',
+            background: theme === 'dark' ? '#1a1a22' : '#f5f6f8',
+            color: theme === 'dark' ? '#e8e8e8' : '#222',
+            resize: 'none',
+            fontSize: '14px'
+          }}
+        />
+        
+        <button onClick={generateContent} disabled={isLoading} style={{ padding: '8px', background: '#409eff', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '14px', opacity: isLoading ? 0.6 : 1 }}>
+          {isLoading ? '🤖 生成中...' : '🚀 生成内容'}
+        </button>
+        
+        <div style={{ margin: '8px 0', borderTop: `1px dashed ${theme === 'dark' ? '#333' : '#e0e0e0'}` }}></div>
+        
+        <div style={{ fontWeight: 'bold' }}>AI对话</div>
+        <div style={{
+          height: '150px',
+          overflowY: 'auto',
+          padding: '8px',
+          border: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}`,
+          borderRadius: '4px',
+          background: theme === 'dark' ? '#1a1a22' : '#f5f6f8'
+        }}>
+          {chatHistory.map((item, idx) => (
+            <div key={idx} style={{
+              padding: '6px',
+              margin: '4px 0',
+              borderRadius: '4px',
+              background: item.type === 'user' ? '#409eff' : theme === 'dark' ? '#25252d' : '#e8e8e8',
+              color: item.type === 'user' ? '#fff' : 'inherit'
+            }}>
+              <strong>{item.type === 'user' ? '我' : 'AI'}：</strong>{item.content}
+            </div>
+          ))}
+          {chatHistory.length === 0 && (
+            <div style={{ textAlign: 'center', color: '#999', padding: '20px' }}>暂无对话记录</div>
+          )}
+        </div>
+        
+        <div style={{ display: 'flex', gap: '6px' }}>
+          <input
+            value={chatInput}
+            onChange={(e) => setChatInput(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && sendChat()}
+            placeholder="输入修改需求..."
+            style={{
+              flex: 1,
+              padding: '6px 8px',
+              borderRadius: '4px',
+              border: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}`,
+              background: theme === 'dark' ? '#1a1a22' : '#fff',
+              color: theme === 'dark' ? '#e8e8e8' : '#222'
+            }}
+          />
+          <button onClick={sendChat} style={{ padding: '6px 12px', background: '#409eff', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer' }}>发送</button>
+          <button onClick={clearChat} style={{ padding: '6px 12px', background: '#f56c6c', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer' }}>清空</button>
+        </div>
+        
+        <div style={{ margin: '8px 0', borderTop: `1px dashed ${theme === 'dark' ? '#333' : '#e0e0e0'}` }}></div>
+        
+        <div style={{ fontWeight: 'bold' }}>写作工具箱</div>
+        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+          {['情绪素材', '修辞描写', '场景描写', '诗词典故'].map(type => (
+            <button
+              key={type}
+              onClick={() => getToolMaterial(type)}
+              style={{ padding: '6px 12px', background: '#909399', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer' }}
+            >
+              {type}
+            </button>
+          ))}
+        </div>
+        <textarea
+          value={toolResult}
+          onChange={(e) => setToolResult(e.target.value)}
+          placeholder="点击上方按钮获取写作素材"
+          style={{
+            height: '100px',
+            padding: '8px',
+            border: `1px solid ${theme === 'dark' ? '#333' : '#e0e0e0'}`,
+            borderRadius: '4px',
+            background: theme === 'dark' ? '#1a1a22' : '#f5f6f8',
+            color: theme === 'dark' ? '#e8e8e8' : '#222',
+            resize: 'none',
+            fontSize: '14px'
+          }}
+        />
+      </div>
+    </div>
+  );
+}
